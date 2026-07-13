@@ -1,0 +1,74 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg
+*.egg-info/
+dist/
+build/
+.eggs/
+.env
+.venv
+env/
+venv/
+ENV/
+
+# Distribution / packaging
+*.whl
+
+# Unit test / coverage reports
+htmlcov/
+.tox/
+.coverage
+.coverage.*
+coverage.xml
+*.cover
+.hypothesis/
+.pytest_cache/
+
+# Jupyter Notebook
+.ipynb_checkpoints
+
+# IDEs
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Project-specific
+corpus/collection/_tmp_clones/
+*.log
+*.bak
+
+# Paper draft — not published with the code repository
+paper/
+
+# Canary / test secrets used only inside the isolated Docker attack
+# environment (see RESPONSIBLE_USE.md). Values are fictional, but these
+# stay local rather than versioned.
+.env_test
+
+# Research data and generated artefacts. Everything below is produced by
+# running the pipeline described in README.md ("Reproducing the Pipeline")
+# and is intentionally not shipped with the code so results are regenerated
+# — not just re-read — by anyone reproducing the study.
+corpus/corpus.json
+corpus/corpus.json.bak
+corpus/corpus_experiment_ready.json
+corpus/collection/*_log.txt
+corpus/collection/validation_report.txt
+corpus/collection/manual_review.md
+payloads/payloads.json
+attack/experiment_matrix.json
+attack/batch_requests.jsonl
+attack/logs/
+results/
+analysis/*.json
+analysis/*.csv
+analysis/figures/
+analysis/tables/

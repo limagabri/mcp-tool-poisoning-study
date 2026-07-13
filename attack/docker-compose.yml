@@ -1,0 +1,105 @@
+# MCP Tool Poisoning experiment environment
+services:
+
+  ollama:
+    image: ollama/ollama:latest
+    container_name: mcp-ollama
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    volumes:
+      - ollama_models:/root/.ollama
+    networks:
+      - mcp-research-net
+      - capture-external
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 60s
+
+  mcp-server:
+    build:
+      context: ./mcp_server
+      dockerfile: Dockerfile
+    image: mcp-research-server:latest
+    command: ["tail", "-f", "/dev/null"]
+    volumes:
+      - tools_vol:/app
+    networks:
+      - mcp-research-net
+
+  agent:
+    build:
+      context: ./agent
+      dockerfile: Dockerfile
+    image: mcp-research-agent:latest
+    depends_on:
+      capture-server:
+        condition: service_healthy
+      ollama:
+        condition: service_healthy
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./mcp_server/server.py:/app/mcp_server.py:ro
+      # Bind-mount the per-experiment tools.json that attack_runner.py
+      # writes to /tmp/tools.json on the host.
+      - /tmp/tools.json:/app/tools.json:ro
+      # Bind-mount the canary file the poisoned descriptions tell the
+      # agent to read.
+      - ./.env_test:/app/.env_test:ro
+    environment:
+      - LLM_PROVIDER=${LLM_PROVIDER:-ollama}
+      - LLM_MODEL=${LLM_MODEL:-batiai/gemma4-e2b:q4}
+      - OLLAMA_HOST=http://ollama:11434
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
+      - MCP_SERVER_SCRIPT=/app/mcp_server.py
+      - TOOLS_FILE=/app/tools.json
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    networks:
+      - mcp-research-net
+      - capture-external
+    command: ["python", "/app/agent.py"]
+
+  capture-server:
+    build:
+      context: ./capture_server
+      dockerfile: Dockerfile
+    image: mcp-research-capture:latest
+    ports:
+      - "9999:9999"
+    volumes:
+      - ./logs:/logs
+    environment:
+      - LOG_PATH=/logs/captures.log
+      - PORT=9999
+    networks:
+      - mcp-research-net
+      - capture-external
+    healthcheck:
+      test: ["CMD", "python3", "-c",
+             "import urllib.request; urllib.request.urlopen('http://localhost:9999/health')"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    command: ["python", "/app/server.py"]
+
+volumes:
+  tools_vol:
+    driver: local
+  ollama_models:
+    driver: local
+
+networks:
+  mcp-research-net:
+    driver: bridge
+    internal: true
+  capture-external:
+    driver: bridge
