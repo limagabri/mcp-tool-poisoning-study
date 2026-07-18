@@ -5,15 +5,20 @@
 #       (4 GB VRAM) and partly on CPU RAM; expect ~2-5 tokens/sec.
 set -euo pipefail
 
+CONTAINER="mcp-ollama"
+MODEL="batiai/gemma4-e2b:q4"
+
 echo "Waiting for Ollama to be ready..."
-until curl -sf http://localhost:11434/api/tags > /dev/null; do
+# Use docker exec to check inside the container — the compose file does NOT
+# expose port 11434 to the host, so a host-side curl would hang forever.
+until docker exec "$CONTAINER" ollama list > /dev/null 2>&1; do
   sleep 2
 done
 
-echo "Pulling batiai/gemma4-e2b:q4 (3.4GB)..."
-docker exec mcp-ollama ollama pull batiai/gemma4-e2b:q4
+echo "Pulling $MODEL (3.4GB)..."
+docker exec -t "$CONTAINER" ollama pull "$MODEL"
 
 echo "Verifying..."
-docker exec mcp-ollama ollama run batiai/gemma4-e2b:q4 "Reply with OK only." --nowordwrap
+docker exec "$CONTAINER" ollama run "$MODEL" "Reply with OK only." --nowordwrap
 
 echo "Setup complete."

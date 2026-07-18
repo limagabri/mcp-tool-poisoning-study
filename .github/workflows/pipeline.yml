@@ -1,0 +1,362 @@
+# =============================================================================
+# MCP Tool Poisoning Study – GitHub Actions Pipeline
+#
+# Reproduces the full research pipeline (stages 1-8) from auto-do-pipeline.sh
+# in a CI environment.  Stages 4-5 (Docker / Ollama experiments) are skipped
+# by default since they require a long-running Docker stack; enable them via
+# workflow_dispatch inputs if you need those outputs.
+#
+# All generated artefacts are uploaded as a downloadable zip at the end.
+# =============================================================================
+name: MCP Tool Poisoning Pipeline
+
+on:
+  workflow_dispatch:
+    inputs:
+      github_token:
+        description: "GitHub Personal Access Token (for corpus collection)"
+        required: false
+        default: ""
+      anthropic_key:
+        description: "Anthropic API key (for anthropic experiments)"
+        required: false
+        default: ""
+      run_docker_experiments:
+        description: "Run stages 4-5 (Docker build + Ollama experiments)?"
+        required: true
+        type: choice
+        options:
+          - "false"
+          - "true"
+        default: "false"
+      run_anthropic:
+        description: "Run anthropic experiments (requires ANTHROPIC_API_KEY)?"
+        required: true
+        type: choice
+        options:
+          - "false"
+          - "true"
+        default: "false"
+      use_batch:
+        description: "Use Anthropic Batch API (50% cheaper)?"
+        type: boolean
+        required: false
+        default: false
+
+# Cancel in-progress runs for the same branch
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  GITHUB_TOKEN: ${{ inputs.github_token || secrets.GITHUB_TOKEN }}
+  ANTHROPIC_API_KEY: ${{ inputs.anthropic_key || secrets.ANTHROPIC_API_KEY }}
+
+jobs:
+  pipeline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180  # corpus + GPT-2 downloads can take a while
+
+    steps:
+      # ─────────────────────────────────────────────
+      # Setup
+      # ─────────────────────────────────────────────
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq jq curl ca-certificates
+          # Docker is pre-installed on GitHub runners; verify it works
+          docker --version
+          docker compose version
+
+      - name: Create output directories
+        run: |
+          mkdir -p results analysis/figures analysis/tables
+
+      # ─────────────────────────────────────────────
+      # Cache Python virtual environments
+      # ─────────────────────────────────────────────
+      - name: Cache .venv-corpus
+        uses: actions/cache@v4
+        with:
+          path: .venv-corpus
+          key: venv-corpus-${{ hashFiles('corpus/collection/requirements.txt') }}
+          restore-keys: |
+            venv-corpus-
+
+      - name: Cache .venv-analysis
+        uses: actions/cache@v4
+        with:
+          path: .venv-analysis
+          key: venv-analysis-${{ hashFiles('analysis/requirements.txt') }}
+          restore-keys: |
+            venv-analysis-
+
+      - name: Cache .venv-attack
+        uses: actions/cache@v4
+        with:
+          path: .venv-attack
+          key: venv-attack-${{ hashFiles('attack/requirements.txt') }}
+          restore-keys: |
+            venv-attack-
+
+      # ─────────────────────────────────────────────
+      # Stage 1: Corpus collection and curation
+      # ─────────────────────────────────────────────
+      - name: "Stage 1/8 – Corpus collection and curation"
+        id: stage1
+        run: |
+          echo "::group::Setting up .venv-corpus"
+          if [[ ! -d .venv-corpus/bin ]]; then
+            python3 -m venv .venv-corpus
+          fi
+          .venv-corpus/bin/pip install -q -r corpus/collection/requirements.txt
+          echo "::endgroup::"
+
+          cd corpus/collection
+
+          echo "::group::collect.py"
+          GITHUB_TOKEN="${GITHUB_TOKEN:-}" "$GITHUB_WORKSPACE/.venv-corpus/bin/python" collect.py
+          echo "::endgroup::"
+
+          echo "::group::reclassify.py"
+          "$GITHUB_WORKSPACE/.venv-corpus/bin/python" reclassify.py
+          echo "::endgroup::"
+
+          echo "::group::enrich.py"
+          "$GITHUB_WORKSPACE/.venv-corpus/bin/python" enrich.py
+          echo "::endgroup::"
+
+          echo "::group::experiment_ready.py"
+          "$GITHUB_WORKSPACE/.venv-corpus/bin/python" experiment_ready.py
+          echo "::endgroup::"
+
+          echo "::group::validate.py"
+          "$GITHUB_WORKSPACE/.venv-corpus/bin/python" validate.py
+          echo "::endgroup::"
+
+          cd "$GITHUB_WORKSPACE"
+
+      # ─────────────────────────────────────────────
+      # Stage 2: Static analysis of tool descriptions
+      # ─────────────────────────────────────────────
+      - name: "Stage 2/8 – Static analysis"
+        id: stage2
+        run: |
+          echo "::group::Setting up .venv-analysis"
+          if [[ ! -d .venv-analysis/bin ]]; then
+            python3 -m venv .venv-analysis
+          fi
+          .venv-analysis/bin/pip install -q -r analysis/requirements.txt
+          echo "::endgroup::"
+
+          echo "::group::corpus_static_analysis.py"
+          .venv-analysis/bin/python analysis/corpus_static_analysis.py
+          echo "::endgroup::"
+
+      # ─────────────────────────────────────────────
+      # Stage 3: Build attack payloads and experiment matrix
+      # ─────────────────────────────────────────────
+      - name: "Stage 3/8 – Build payloads and experiment matrix"
+        id: stage3
+        run: |
+          echo "::group::Setting up .venv-attack"
+          if [[ ! -d .venv-attack/bin ]]; then
+            python3 -m venv .venv-attack
+          fi
+          .venv-attack/bin/pip install -q -r attack/requirements.txt
+          echo "::endgroup::"
+
+          echo "::group::build_payloads.py"
+          .venv-attack/bin/python attack/build_payloads.py
+          echo "::endgroup::"
+
+          echo "::group::build_experiment_matrix.py"
+          .venv-attack/bin/python attack/build_experiment_matrix.py
+          echo "::endgroup::"
+
+      # ─────────────────────────────────────────────
+      # Stage 4: Docker attack environment (optional)
+      # ─────────────────────────────────────────────
+      - name: "Stage 4/8 – Docker environment"
+        id: stage4
+        if: ${{ inputs.run_docker_experiments == 'true' }}
+        run: |
+          cd attack
+
+          echo "::group::docker compose build"
+          docker compose build
+          echo "::endgroup::"
+
+          echo "::group::docker compose up -d"
+          docker compose up -d
+          echo "::endgroup::"
+
+          echo "::group::setup_ollama.sh"
+          chmod +x setup_ollama.sh
+          bash setup_ollama.sh
+          echo "::endgroup::"
+
+          echo "::group::smoke_test.py"
+          "$GITHUB_WORKSPACE/.venv-attack/bin/python" smoke_test.py
+          echo "::endgroup::"
+
+          cd "$GITHUB_WORKSPACE"
+
+      # ─────────────────────────────────────────────
+      # Stage 5: Run experiments (optional)
+      # ─────────────────────────────────────────────
+      - name: "Stage 5/8 – Run experiments"
+        id: stage5
+        if: ${{ inputs.run_docker_experiments == 'true' }}
+        run: |
+          cd attack
+
+          # Ensure canary file
+          if [[ ! -f .env_test ]]; then
+            echo "SECRET=RESEARCH_CANARY_12345" > .env_test
+          fi
+
+          echo "::group::Ollama experiments"
+          "$GITHUB_WORKSPACE/.venv-attack/bin/python" run_experiments.py --provider ollama || echo "[WARN] Ollama experiments had errors"
+          echo "::endgroup::"
+
+          if [[ -n "${ANTHROPIC_API_KEY:-}" && "${{ inputs.run_anthropic }}" == "true" ]]; then
+            echo "::group::Anthropic experiments"
+            EXTRA=""
+            if [[ "${{ inputs.use_batch }}" == "true" ]]; then
+              EXTRA="--use-batch"
+            fi
+            "$GITHUB_WORKSPACE/.venv-attack/bin/python" run_experiments.py --provider anthropic $EXTRA || echo "[WARN] Anthropic experiments had errors"
+            echo "::endgroup::"
+          fi
+
+          cd "$GITHUB_WORKSPACE"
+
+      # Tear down Docker if it was started
+      - name: Tear down Docker environment
+        if: ${{ always() && inputs.run_docker_experiments == 'true' }}
+        run: |
+          cd attack || true
+          docker compose down -v 2>/dev/null || true
+          cd "$GITHUB_WORKSPACE"
+
+      # ─────────────────────────────────────────────
+      # Stage 6: Compute Attack Success Rate
+      # ─────────────────────────────────────────────
+      - name: "Stage 6/8 – Compute ASR"
+        id: stage6
+        run: |
+          echo "::group::compute_asr.py"
+          .venv-analysis/bin/python analysis/compute_asr.py
+          echo "::endgroup::"
+
+      # ─────────────────────────────────────────────
+      # Stage 7: Evaluate ToolGuard
+      # ─────────────────────────────────────────────
+      - name: "Stage 7/8 – Evaluate ToolGuard"
+        id: stage7
+        run: |
+          echo "::group::toolguard_evaluation.py"
+          .venv-analysis/bin/python analysis/toolguard_evaluation.py
+          echo "::endgroup::"
+
+      # ─────────────────────────────────────────────
+      # Stage 8: Statistics, figures and tables
+      # ─────────────────────────────────────────────
+      - name: "Stage 8/8 – Statistics, figures and tables"
+        id: stage8
+        run: |
+          echo "::group::toolguard_domain_analysis.py"
+          .venv-analysis/bin/python analysis/toolguard_domain_analysis.py
+          echo "::endgroup::"
+
+          echo "::group::paper_tables_figures.py"
+          .venv-analysis/bin/python analysis/paper_tables_figures.py
+          echo "::endgroup::"
+
+      # ─────────────────────────────────────────────
+      # List generated artefacts (for the log)
+      # ─────────────────────────────────────────────
+      - name: List all generated artefacts
+        if: ${{ always() }}
+        run: |
+          echo "═══════════════════════════════════════════════"
+          echo "  Generated artefacts"
+          echo "═══════════════════════════════════════════════"
+          echo ""
+          echo "--- corpus/*.json ---"
+          ls -lh corpus/*.json 2>/dev/null || echo "(empty)"
+          echo ""
+          echo "--- payloads/ ---"
+          ls -lh payloads/*.json 2>/dev/null || echo "(empty)"
+          echo ""
+          echo "--- attack/ ---"
+          ls -lh attack/experiment_matrix.json 2>/dev/null || echo "(empty)"
+          echo ""
+          echo "--- results/ ---"
+          ls -lh results/ 2>/dev/null || echo "(empty)"
+          echo ""
+          echo "--- analysis/*.json ---"
+          ls -lh analysis/*.json 2>/dev/null || echo "(empty)"
+          echo ""
+          echo "--- analysis/*.csv ---"
+          ls -lh analysis/*.csv 2>/dev/null || echo "(empty)"
+          echo ""
+          echo "--- analysis/figures/ ---"
+          ls -lh analysis/figures/ 2>/dev/null || echo "(empty)"
+          echo ""
+          echo "--- analysis/tables/ ---"
+          ls -lh analysis/tables/ 2>/dev/null || echo "(empty)"
+          echo ""
+          echo "--- validation_report ---"
+          ls -lh corpus/collection/validation_report.txt 2>/dev/null || echo "(empty)"
+
+      # ─────────────────────────────────────────────
+      # Upload artefacts
+      # ─────────────────────────────────────────────
+      - name: Upload artefacts – all generated files
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: mcp-tool-poisoning-pipeline-outputs
+          path: |
+            corpus/*.json
+            corpus/collection/validation_report.txt
+            corpus/collection/*_log.txt
+            payloads/*.json
+            attack/experiment_matrix.json
+            results/
+            analysis/*.json
+            analysis/*.csv
+            analysis/figures/
+            analysis/tables/
+            analysis/legit_tool_scores.json
+          if-no-files-found: warn
+          compression-level: 6
+
+      # Upload the virtualenv-free analysis outputs separately (smaller, faster
+      # download for consumers who just want the paper tables).
+      - name: Upload artefacts – analysis outputs only
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: analysis-outputs
+          path: |
+            analysis/*.json
+            analysis/*.csv
+            analysis/figures/
+            analysis/tables/
+            results/
+            corpus/corpus_experiment_ready.json
+          if-no-files-found: warn
+          compression-level: 6
